@@ -11,6 +11,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createApi } from './lib/api.js'
 import { createBilling } from './lib/billing.js'
+import { registerAntigravityBridge } from './lib/antigravity.js'
 import { createFileOpener, defaultOpenRoots } from './lib/open.js'
 import { Orchestrator } from './lib/orchestrator.js'
 import { StateStore, defaultStateDir } from './lib/state.js'
@@ -100,6 +101,28 @@ export async function apply(ctx, rawConfig = {}) {
   const store = new StateStore(join(stateDir, 'state.json'))
   const orchestrator = new Orchestrator({ ctx, store, stateDir })
   await orchestrator.load()
+
+  // The Antigravity bridge is an optional MCP server owned by this plugin's
+  // lifetime. `mcpManager` (mounted by dsh-web-app) lets a plugin contribute a
+  // server without writing profile config; a profile that already configures
+  // the same server statically is left untouched. A profile without the
+  // manager still loads the plugin and simply loses the bridge tools.
+  ctx.effect(() => {
+    try {
+      const bridge = registerAntigravityBridge(ctx)
+      orchestrator.setAntigravityBridge(bridge)
+      if (bridge.registered) {
+        ctx.logger.info('dsh-super-agent: Antigravity bridge MCP server %s', bridge.reason)
+        return () => bridge.dispose?.()
+      }
+      ctx.logger.info('dsh-super-agent: Antigravity bridge not registered: %s', bridge.reason)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      orchestrator.setAntigravityBridge({ registered: false, reason: `registration failed: ${message}` })
+      ctx.logger.warn('dsh-super-agent: could not register the Antigravity bridge MCP server: %s', message)
+    }
+    return undefined
+  }, 'dsh-super-agent: Antigravity bridge MCP server')
 
   // Backstop for a denied built-in call that slips past the per-agent deny
   // restrictions: fail it as a normal tool error instead of running host work

@@ -13,6 +13,17 @@ import { basename, isAbsolute, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { PENDING_DECISION_CONTEXT_GUIDANCE, PendingStore } from './pending.js'
 import { MAX_TAG_CHARS, MAX_WORKER_TAGS, normalizeTags } from './state.js'
+import {
+  ANTIGRAVITY_ASSIGNMENT_PROTOCOL,
+  ANTIGRAVITY_PROMPT,
+  ANTIGRAVITY_RESULT_SCHEMA,
+  ANTIGRAVITY_WORKER_KIND,
+  BRIDGE_SERVER_NAME,
+  BRIDGE_TOOLS,
+  normalizeAntigravityResult,
+  normalizeWorkerKind,
+  STANDARD_WORKER_KIND,
+} from './antigravity.js'
 
 export const PLUGIN_NAME = 'dsh-super-agent'
 const PROGRESS_LIMIT = 80
@@ -31,7 +42,7 @@ const SUPER_PROMPT_TEMPLATE = `You are the Super Agent: a persistent orchestrato
 Your job is to understand the request, plan, split it into worker tasks, dispatch, relay progress, and decide what to do next. Every host action belongs to a worker: shell commands, reading/writing/editing files, searching, builds, tests, git, scripts, browsing, log inspection, scheduling, and document or office work. Only pure conversation stays here: answering, clarifying, summarizing worker output, and dispatching follow-ups.
 
 Tools:
-- superagent_dispatch_task: start a new worker conversation. Always give it a short title, a complete self-contained brief, and either an existing workspace or a new workspace request. The worker persists after the task and can receive follow-ups.
+- superagent_dispatch_task: start a new worker conversation. Always give it a short title, a complete self-contained brief, and either an existing workspace or a new workspace request. The worker persists after the task and can receive follow-ups. Pass worker_kind "antigravity" when the work should run inside the Antigravity CLI: that worker drives the antigravity-bridge MCP tools instead of host tools and returns a structured status/summary/artifacts/evidence/errors result.
 - superagent_send_message: send a follow-up to an existing worker.
 - superagent_list_workers: list workers and their live status.
 - superagent_worker_output: read a worker's latest output and recent progress.
@@ -59,6 +70,7 @@ Working rules:
 11. Delegation always goes through superagent_dispatch_task. One-shot subagent, workflow, teammate, and team-task tools are unavailable; those bypass the persistent worker conversation that this panel tracks.
 12. You do not have an ask_user_question tool and its built-in cards are unavailable. When the user must choose, call superagent_pending_decision with action "create": ask one concrete decision in question, write the decision-ready context described below, and keep options to short labels. Do not just write the question and any options as text and stop: the pending decision card is the interactive path, and the user's answer arrives as a user message in this conversation.
 13. Use superagent_worker_tags to keep related workers organized when the user names a project, theme, or workstream. Tags are short (for example "quant", "dsh", "infra"); set or replace with action "set", append with "add", and list the current assignments with "list". The user can also edit them in the panel, and filters apply to the conversation list.
+14. Antigravity workers: pass worker_kind "antigravity" when the user explicitly wants Antigravity/Gemini or the task should run in the Antigravity CLI environment. Their brief still needs the goal, absolute paths, constraints, and expected output. They cannot use host tools, and mutating actions need explicit authorization in the brief because Antigravity's headless mode auto-denies actions that require review. Their structured result arrives as a notice and through superagent_worker_output; report its status, summary, artifacts, and errors.
 
 Decision-card context:
 ${PENDING_DECISION_CONTEXT_GUIDANCE}`
@@ -258,6 +270,18 @@ export const SUPER_DENY = [
 /** Workers report open questions to the Super Agent instead of asking the user directly. */
 const WORKER_DENY = ['ask_user_question']
 
+/**
+ * An Antigravity worker is a bridge, not a host operator. It keeps the
+ * plugin's own reporting/result tools (scoped registrations are exempt from
+ * restrictions) and the bridge's MCP tools; every inherited host tool is
+ * denied so the worker cannot quietly substitute local work for Antigravity.
+ * Planning tools are denied too: they spend the turn without moving the job.
+ */
+export const ANTIGRAVITY_DENY = [
+  ...SUPER_DENY,
+  'todo_write', 'create_goal', 'get_goal', 'update_goal', 'exit_plan_mode',
+]
+
 /** Short random suffix for session ids and directory names. */
 const shortId = (length = 12) => randomUUID().replaceAll('-', '').slice(0, length)
 
@@ -292,6 +316,21 @@ function clip(value, limit) {
 function clipKeepLines(value, limit) {
   const text = String(value ?? '').trim()
   return text.length <= limit ? text : `${text.slice(0, limit - 1)}…`
+}
+
+/** The worker kind of a conversation record; legacy workers are standard. */
+export function workerKindOf(conversation) {
+  return conversation?.workerKind === ANTIGRAVITY_WORKER_KIND ? ANTIGRAVITY_WORKER_KIND : STANDARD_WORKER_KIND
+}
+
+/** The worker-record status that mirrors one Antigravity result status. */
+function statusForAntigravityResult(status) {
+  switch (status) {
+    case 'completed': return 'waiting'
+    case 'blocked': return 'needs_input'
+    case 'stopped': return 'stopped'
+    default: return 'failed'
+  }
 }
 
 /** Extract text blocks from a message-like value. */
@@ -424,6 +463,11 @@ const DISPATCH_SCHEMA = {
     provider: { type: 'string', description: 'Optional LLM provider id for this worker only (for example didi-global). Omit to make the worker inherit your own current provider and model. Supply it together with model, or pass model as "provider/model".' },
     model: { type: 'string', description: 'Optional exact model id for this worker, either "model" or "provider/model" (for example didi-global/claude-opus-5-5). Omit to inherit your own current model. An explicit route must be registered on this Host, otherwise the dispatch fails with the Host reason instead of silently falling back.' },
     reasoning_effort: { type: 'string', description: 'Optional reasoning effort for an explicitly selected worker route. Requires provider and model; omit to use the selected model\'s own default, or to keep your own effort when the worker inherits your route.' },
+    worker_kind: {
+      type: 'string',
+      enum: ['standard', 'antigravity'],
+      description: 'Worker implementation. "standard" (default) is a normal Harness worker with host tools. "antigravity" is a bridge worker: it cannot use host tools, drives the antigravity-bridge MCP tools in an Antigravity CLI conversation, and returns a structured status/summary/artifacts/evidence/errors result. Use it when the user asks for Antigravity or the work belongs in that environment.',
+    },
   },
   required: ['title', 'prompt', 'theme'],
 }
@@ -577,6 +621,17 @@ export class Orchestrator {
     this.modelQueue = Promise.resolve()
     this.decorationErrors = []
     this.runtimeErrors = []
+    // Observable outcome of the plugin's MCP registration, surfaced in
+    // `state().diagnostics` for the panel/API and for deployment checks.
+    this.antigravityBridge = { registered: false, reason: 'not initialised' }
+  }
+
+  /** Record the outcome of the Antigravity bridge registration (index.js calls this). */
+  setAntigravityBridge(info) {
+    this.antigravityBridge = {
+      registered: info?.registered === true,
+      reason: typeof info?.reason === 'string' ? info.reason : '',
+    }
   }
 
   /** Load durable state, downgrade orphaned statuses, and re-decorate live agents. */
@@ -670,6 +725,7 @@ export class Orchestrator {
       diagnostics: {
         decorationErrors: this.decorationErrors.slice(-5),
         runtimeErrors: this.runtimeErrors.slice(-5),
+        antigravityBridge: { ...this.antigravityBridge },
       },
     }
   }
@@ -716,6 +772,8 @@ export class Orchestrator {
       lastOutput: record.lastOutput,
       tags: Array.isArray(record.tags) ? record.tags.slice() : [],
       progress: record.progress.slice(-3),
+      ...(record.kind === 'worker' ? { workerKind: workerKindOf(record) } : {}),
+      ...(record.antigravityResult === undefined ? {} : { antigravityResult: { ...record.antigravityResult } }),
       ...(record.model === undefined ? {} : { model: { ...record.model } }),
     }
   }
@@ -1422,10 +1480,11 @@ export class Orchestrator {
   }
 
   /** Start a worker conversation and hand it the task assignment. */
-  async dispatchTask({ parentId, title, prompt, workspace, newWorkspace, theme, justification, provider, model, reasoningEffort }) {
+  async dispatchTask({ parentId, title, prompt, workspace, newWorkspace, theme, justification, provider, model, reasoningEffort, workerKind }) {
     const parent = this.requireSuper(parentId)
     const taskTitle = requireString(title, 'title')
     const assignment = requireString(prompt, 'prompt')
+    const kind = normalizeWorkerKind(workerKind)
     const route = this.dispatchRoute({ parentId: parent.id, provider, model, reasoningEffort })
     await this.preflightDispatchRoute(route)
     const themeId = typeof theme === 'string' && theme.trim().length > 0 ? normalizeThemeId(theme) : ''
@@ -1447,6 +1506,7 @@ export class Orchestrator {
     const record = {
       id,
       kind: 'worker',
+      workerKind: kind,
       title: taskTitle,
       workspaceId: target.id,
       workspacePath: target.path,
@@ -1457,7 +1517,9 @@ export class Orchestrator {
       status: 'dispatching',
       lastMessage: '',
       lastOutput: '',
-      tags: [],
+      // The existing tag rail is the panel surface for the worker kind: an
+      // Antigravity worker is filterable without a client-side code change.
+      tags: kind === ANTIGRAVITY_WORKER_KIND ? ['antigravity'] : [],
       turnReportedDone: false,
       progress: [],
       ...(route.provider === undefined
@@ -1498,6 +1560,8 @@ export class Orchestrator {
       })
       return {
         ...this.view(this.store.conversation(id)),
+        worker_kind: kind,
+        ...(kind === ANTIGRAVITY_WORKER_KIND ? { bridge_ready: this.antigravityBridgeReady() } : {}),
         theme: themeId || null,
         workspace_created: workspaceCreated,
         workspace_reused: workspaceReused,
@@ -1519,9 +1583,20 @@ export class Orchestrator {
     }
   }
 
+  /** Whether every bridge MCP tool is currently registered on the Host. */
+  antigravityBridgeReady() {
+    const tools = this.ctx.tools
+    if (!tools || typeof tools.get !== 'function') return false
+    try {
+      return Object.values(BRIDGE_TOOLS).every((name) => tools.get(name) !== undefined)
+    } catch {
+      return false
+    }
+  }
+
   /** The first message a worker receives. */
   assignmentText(parent, worker, assignment) {
-    return [
+    const lines = [
       `You were dispatched by the Super Agent conversation "${parent.title}" (${parent.id}).`,
       '',
       `Task: ${worker.title}`,
@@ -1529,8 +1604,12 @@ export class Orchestrator {
       '',
       assignment,
       '',
-      'Report meaningful progress with superagent_report_progress. Your final assistant message is relayed to the Super Agent, so end with a concise result and what you verified.',
-    ].join('\n')
+    ]
+    if (workerKindOf(worker) === ANTIGRAVITY_WORKER_KIND) {
+      lines.push(ANTIGRAVITY_ASSIGNMENT_PROTOCOL, '')
+    }
+    lines.push('Report meaningful progress with superagent_report_progress. Your final assistant message is relayed to the Super Agent, so end with a concise result and what you verified.')
+    return lines.join('\n')
   }
 
   /** Send a follow-up to a worker. */
@@ -1593,6 +1672,7 @@ export class Orchestrator {
     return {
       worker: this.view(worker),
       last_output: worker.lastOutput,
+      ...(worker.antigravityResult === undefined ? {} : { antigravity_result: { ...worker.antigravityResult } }),
       progress: worker.progress.slice(-count),
     }
   }
@@ -1910,11 +1990,21 @@ export class Orchestrator {
     if (deny) disposers.push(deny)
   }
 
-  /** Register the worker prompt and reporting tool on one agent scope. */
+  /** Register the worker prompt and reporting tools on one agent scope. */
   decorateWorker(agent, conversation, disposers) {
-    disposers.push(agent.ctx.systemPrompt.section({ name: 'dsh-super-agent:worker', order: 9999, interpolate: false, text: WORKER_PROMPT }))
+    const kind = workerKindOf(conversation)
+    const antigravity = kind === ANTIGRAVITY_WORKER_KIND
+    disposers.push(agent.ctx.systemPrompt.section({
+      name: 'dsh-super-agent:worker',
+      order: 9999,
+      interpolate: false,
+      text: antigravity ? ANTIGRAVITY_PROMPT : WORKER_PROMPT,
+    }))
     for (const definition of this.workerTools(conversation.id)) disposers.push(agent.ctx.tools.register(definition))
-    const deny = this.denyTools(agent, WORKER_DENY)
+    if (antigravity) {
+      for (const definition of this.antigravityTools(conversation.id)) disposers.push(agent.ctx.tools.register(definition))
+    }
+    const deny = this.denyTools(agent, antigravity ? ANTIGRAVITY_DENY : WORKER_DENY)
     if (deny) disposers.push(deny)
   }
 
@@ -1980,13 +2070,17 @@ export class Orchestrator {
     if (id === undefined) return undefined
     const conversation = this.store.conversation(id)
     if (conversation === undefined) return undefined
-    const denied = conversation.kind === 'super' ? SUPER_DENY : WORKER_DENY
+    const antigravity = conversation.kind === 'worker' && workerKindOf(conversation) === ANTIGRAVITY_WORKER_KIND
+    const denied = conversation.kind === 'super' ? SUPER_DENY : antigravity ? ANTIGRAVITY_DENY : WORKER_DENY
     if (!denied.includes(exec.name)) return undefined
     if (exec.name === 'ask_user_question') {
       return 'ask_user_question is unavailable here: ask in a normal message or use superagent_pending_decision.'
     }
-    return conversation.kind === 'super'
-      ? `${exec.name} is unavailable in the Super Agent conversation; dispatch a worker for host work.`
+    if (conversation.kind === 'super') {
+      return `${exec.name} is unavailable in the Super Agent conversation; dispatch a worker for host work.`
+    }
+    return antigravity
+      ? `${exec.name} is unavailable in an Antigravity worker; use the ${BRIDGE_SERVER_NAME} MCP tools and let Antigravity perform the work.`
       : `${exec.name} is unavailable in worker conversations.`
   }
 
@@ -2008,6 +2102,7 @@ export class Orchestrator {
           provider: args.provider,
           model: args.model,
           reasoningEffort: args.reasoning_effort,
+          workerKind: args.worker_kind,
         })),
       tool('superagent_list_workers',
         'List worker conversations with their live status, workspace, and latest result.',
@@ -2092,6 +2187,79 @@ ${PENDING_DECISION_CONTEXT_GUIDANCE}`,
     ]
   }
 
+  /** The extra tool exposed to an Antigravity worker: one structured result. */
+  antigravityTools(workerId) {
+    const orchestrator = this
+    return [
+      tool('superagent_antigravity_result',
+        `Record the structured result of an Antigravity run for the Super Agent. Call once after the bridge job reaches a terminal state. Provide status and summary; pass bridge_status (the raw ${BRIDGE_TOOLS.status} object) so the plugin can extract the final response, denial metadata, and transcript paths. Artifacts are files Antigravity created or changed; evidence is checkable job/conversation/transcript data; errors are permission denials or failures.`,
+        ANTIGRAVITY_RESULT_SCHEMA,
+        async (args) => orchestrator.recordAntigravityResult({
+          workerId,
+          status: args.status,
+          summary: args.summary,
+          artifacts: args.artifacts,
+          evidence: args.evidence,
+          errors: args.errors,
+          jobId: args.job_id,
+          conversationId: args.conversation_id,
+          project: args.project,
+          bridgeStatus: args.bridge_status,
+        })),
+    ]
+  }
+
+  /**
+   * Record, persist, and relay one Antigravity result.
+   *
+   * The result is normalized once (the same function the tests exercise), then
+   * stored on the worker record and surfaced through `view()` /
+   * `superagent_worker_output`. A single notice wakes the Super Agent; the
+   * worker's own turn-end notice is suppressed with `turnReportedDone`.
+   */
+  async recordAntigravityResult({ workerId, status, summary, artifacts, evidence, errors, jobId, conversationId, project, bridgeStatus }) {
+    const worker = this.requireWorker(workerId)
+    if (workerKindOf(worker) !== ANTIGRAVITY_WORKER_KIND) {
+      throw new Error('superagent_antigravity_result is only available to Antigravity workers')
+    }
+    const result = normalizeAntigravityResult({
+      status,
+      summary,
+      artifacts,
+      evidence,
+      errors,
+      job_id: jobId,
+      conversation_id: conversationId,
+      project,
+      bridge_status: bridgeStatus,
+    })
+    const nextStatus = statusForAntigravityResult(result.status)
+    const label = `Antigravity ${result.status}: ${clip(result.summary, 160)}`
+    await this.store.update((state) => {
+      const stored = state.conversations[workerId]
+      const parent = stored?.parentId ? state.conversations[stored.parentId] : undefined
+      if (stored) {
+        stored.antigravityResult = result
+        stored.status = nextStatus
+        stored.updatedAt = this.now()
+        stored.lastMessage = label
+        stored.turnReportedDone = true
+        stored.progress.push({ at: this.now(), status: result.status === 'completed' ? 'done' : result.status, text: clip(result.summary, 1000) })
+        if (stored.progress.length > PROGRESS_LIMIT) stored.progress = stored.progress.slice(-PROGRESS_LIMIT)
+      }
+      if (parent) {
+        parent.updatedAt = this.now()
+        parent.lastMessage = `Worker update: ${clip(label, 120)}`
+      }
+    })
+    const lines = [`Antigravity worker "${worker.title}" finished with status ${result.status}.`, '', `Summary: ${result.summary}`]
+    if (result.artifacts.length > 0) lines.push('', 'Artifacts:', ...result.artifacts.map((artifact) => `- ${artifact.path}${artifact.description ? ` — ${artifact.description}` : ''}`))
+    if (result.errors.length > 0) lines.push('', 'Errors:', ...result.errors.map((error) => `- ${error}`))
+    if (result.evidence.length > 0) lines.push('', `Evidence: ${result.evidence.join(' · ')}`)
+    await this.notifyParent(worker.parentId, clip(lines.join('\n'), MAX_NOTICE_CHARS), `Antigravity ${result.status}: ${worker.title}`)
+    return { ok: true, worker_id: workerId, result }
+  }
+
   /** Record and relay a worker report. */
   async reportProgress({ workerId, summary, status }) {
     const worker = this.requireWorker(workerId)
@@ -2165,7 +2333,12 @@ ${PENDING_DECISION_CONTEXT_GUIDANCE}`,
     const reason = event.data?.reason
     const error = reason?.kind === 'error' ? reason.error?.message ?? 'Worker turn failed' : ''
     const aborted = reason?.kind === 'aborted'
-    const status = error ? 'failed' : aborted ? 'stopped' : looksLikeQuestion(output) ? 'needs_input' : 'waiting'
+    // An Antigravity worker's recorded result is more precise than the generic
+    // turn-end heuristics; keep its status instead of overwriting it.
+    const antigravityResult = workerKindOf(conversation) === ANTIGRAVITY_WORKER_KIND ? conversation.antigravityResult : undefined
+    const status = antigravityResult
+      ? statusForAntigravityResult(antigravityResult.status)
+      : error ? 'failed' : aborted ? 'stopped' : looksLikeQuestion(output) ? 'needs_input' : 'waiting'
     // A worker that already reported `done` during this turn has told the
     // Super Agent the result; do not repeat it from the turn boundary.
     const reportedDone = !error && !aborted && conversation.turnReportedDone === true
@@ -2176,12 +2349,14 @@ ${PENDING_DECISION_CONTEXT_GUIDANCE}`,
         stored.status = status
         stored.updatedAt = this.now()
         stored.lastOutput = output
-        stored.lastMessage = error || clip(output, 200) || (aborted ? 'Stopped' : 'Turn finished')
+        stored.lastMessage = antigravityResult
+          ? `Antigravity ${antigravityResult.status}: ${clip(antigravityResult.summary, 160)}`
+          : error || clip(output, 200) || (aborted ? 'Stopped' : 'Turn finished')
         stored.turnReportedDone = false
         stored.progress.push({
           at: this.now(),
-          status: error ? 'error' : aborted ? 'stopped' : 'turn-end',
-          text: clipKeepLines(output || error || 'Turn finished', 1000),
+          status: antigravityResult ? antigravityResult.status : error ? 'error' : aborted ? 'stopped' : 'turn-end',
+          text: clipKeepLines(antigravityResult ? antigravityResult.summary : (output || error || 'Turn finished'), 1000),
         })
         if (stored.progress.length > PROGRESS_LIMIT) stored.progress = stored.progress.slice(-PROGRESS_LIMIT)
       }
@@ -2190,6 +2365,8 @@ ${PENDING_DECISION_CONTEXT_GUIDANCE}`,
         parent.lastMessage = `Worker ${status}: ${conversation.title}`
       }
     })
+    // The result tool already sent its structured notice.
+    if (antigravityResult) return
     if (error) {
       await this.notifyParent(conversation.parentId, `Worker "${conversation.title}" failed:\n${error}`, `Worker failed: ${conversation.title}`)
       return

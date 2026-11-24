@@ -8,6 +8,7 @@
  */
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import { ANTIGRAVITY_RESULT_STATUSES } from './antigravity.js'
 
 export const STATE_VERSION = 1
 export const MAX_WORKER_TAGS = 8
@@ -52,6 +53,42 @@ function timeOf(value, fallback = 0) {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : fallback
 }
 
+/**
+ * Keep a stored Antigravity result only when it still has the fields the
+ * orchestrator and panel surface. The writer already normalized it, so this is
+ * a defensive load-time trim rather than a second semantic pass.
+ */
+function normalizeStoredAntigravityResult(value) {
+  if (!isRecord(value)) return undefined
+  const status = ANTIGRAVITY_RESULT_STATUSES.includes(value.status) ? value.status : undefined
+  const summary = typeof value.summary === 'string' ? value.summary.trim() : ''
+  if (!status || summary.length === 0) return undefined
+  const artifacts = Array.isArray(value.artifacts)
+    ? value.artifacts
+      .filter((artifact) => isRecord(artifact) && typeof artifact.path === 'string' && artifact.path.trim().length > 0)
+      .slice(0, 20)
+      .map((artifact) => ({
+        path: artifact.path.trim().slice(0, 500),
+        description: typeof artifact.description === 'string' ? artifact.description.slice(0, 300) : '',
+      }))
+    : []
+  const notes = (entries, limit) => (Array.isArray(entries)
+    ? entries.filter((entry) => typeof entry === 'string' && entry.trim().length > 0).slice(0, limit).map((entry) => entry.slice(0, 1200))
+    : [])
+  return {
+    ok: status === 'completed',
+    status,
+    summary: summary.slice(0, 4000),
+    artifacts,
+    evidence: notes(value.evidence, 12),
+    errors: notes(value.errors, 10),
+    jobId: typeof value.jobId === 'string' ? value.jobId : '',
+    conversationId: typeof value.conversationId === 'string' ? value.conversationId : '',
+    project: typeof value.project === 'string' ? value.project : '',
+    ...(isRecord(value.bridge) ? { bridge: { ...value.bridge } } : {}),
+  }
+}
+
 /** Keep only the fields the UI and orchestrator rely on. */
 function normalizeConversation(value) {
   if (!isRecord(value) || typeof value.id !== 'string' || value.id.length === 0) return undefined
@@ -64,9 +101,11 @@ function normalizeConversation(value) {
       text: typeof entry.text === 'string' ? entry.text : '',
     })).slice(-PROGRESS_LIMIT)
     : []
+  const antigravityResult = kind === 'worker' ? normalizeStoredAntigravityResult(value.antigravityResult) : undefined
   return {
     id: value.id,
     kind,
+    ...(kind === 'worker' ? { workerKind: value.workerKind === 'antigravity' ? 'antigravity' : 'standard' } : {}),
     title: typeof value.title === 'string' && value.title.trim() ? value.title.trim() : kind === 'worker' ? 'Worker' : 'Super Agent',
     workspaceId: typeof value.workspaceId === 'string' ? value.workspaceId : '',
     workspacePath: typeof value.workspacePath === 'string' ? value.workspacePath : '',
@@ -80,6 +119,7 @@ function normalizeConversation(value) {
     tags: normalizeTags(value.tags),
     turnReportedDone: value.turnReportedDone === true,
     progress,
+    ...(antigravityResult === undefined ? {} : { antigravityResult }),
   }
 }
 

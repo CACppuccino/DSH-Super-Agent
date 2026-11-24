@@ -84,13 +84,62 @@ A worker runs on the Super Agent's **own** provider and model by default: dispat
 
 Note the difference from the `subagent` tool: `list_subagent_models` / the `subagent` route allowlist authorizes **child LLM routes of one-shot subagents**, and a Session with no recorded `subagent/model-selection-policy` event may only select its own route. Workers are ordinary Sessions, so dispatch is not bound by that allowlist; it is bound by what the Host LLM registry can actually serve.
 
+## Antigravity worker kind
+
+`superagent_dispatch_task` accepts `worker_kind: "standard" | "antigravity"` (default `standard`). An **antigravity** worker is still an ordinary tracked worker Session, but it is a bridge, not a host operator:
+
+- its system prompt is the Antigravity worker prompt (brief Antigravity, observe the job, return one structured result);
+- every inherited host tool (`bash`, `read`, `write`, ...), planning tool, and one-shot delegation tool is denied; the bridge MCP tools remain visible;
+- it receives `superagent_antigravity_result` in addition to `superagent_report_progress`;
+- dispatch auto-tags it `antigravity`, so the existing tag filter surfaces it in the panel; `workerKind` and `antigravityResult` are also carried by the panel state and `superagent_worker_output`.
+
+The worker briefs Antigravity through the `antigravity-bridge` MCP server, waits or polls, then calls `superagent_antigravity_result` with `status` (`completed | blocked | failed | timeout | stopped`), `summary`, `artifacts[{path, description?}]`, `evidence[]`, `errors[]`, and the raw bridge status. The plugin normalizes that into one result — parsing the real `agy --output-format stream-json` envelope, lifting `denied_actions` to `blocked`, and mapping a still-running job to `timeout` — and relays exactly one notice to the Super Agent. `superagent_worker_output` returns it under `antigravity_result`; the worker's final assistant message is relayed as usual. A blocked result maps the worker to `needs_input`; failed/timeout map to `failed`.
+
+### MCP wiring
+
+The Host's `mcp-manager` (mounted by `dsh-web-app`) mounts one `dsh-mcp-client` instance per configured or plugin-registered server. The Super Agent plugin registers the bridge for its own lifetime in `index.js` (`registerAntigravityBridge` in `lib/antigravity.js`):
+
+- server name: `antigravity-bridge`
+- transport: `stdio`
+- command: `/Users/mike/Projects/QuantResearch/tools/antigravity_bridge/agy-bridge`
+- args: `["mcp"]`
+- env: `AGY_BIN=/Users/mike/.local/bin/agy`, `AGY_BRIDGE_STATE_DIR=/Users/mike/.antigravity-bridge`
+- `toolCallTimeoutMs: 240000`, `startupTimeoutMs: 30000`
+
+Model-facing tools: `mcp__antigravity-bridge__antigravity_start_conversation`, `..._continue_conversation`, `..._get_status`, `..._list_conversations`, `..._stop_conversation`, `..._list_models`. A profile that already configures a server with the same name is left untouched; a profile without `mcp-manager` still loads the plugin and reports the reason in `state().diagnostics.antigravityBridge`.
+
+The equivalent static configuration (profile-wide, independent of this plugin) is the `mcp-manager` row in the profile patch:
+
+```yaml
+- id: mcp-manager
+  config:
+    servers:
+      antigravity-bridge:
+        transport: stdio
+        command: /Users/mike/Projects/QuantResearch/tools/antigravity_bridge/agy-bridge
+        args: ['mcp']
+        env:
+          AGY_BIN: /Users/mike/.local/bin/agy
+          AGY_BRIDGE_STATE_DIR: /Users/mike/.antigravity-bridge
+        toolCallTimeoutMs: 240000
+```
+
+### Safety and limits
+
+- Antigravity runs headless (`agy --print`). The bridge does **not** pass `--dangerously-skip-permissions`: actions that need permission review (for example `write_file` outside a trusted workspace) are auto-denied, arrive in `result.denied_actions`, and the plugin reports `blocked`; the run does not hang.
+- Read-only commands (listing, reading) run unattended; the worker prompt defaults every run to read-only and requires explicit authorization in the brief for writes.
+- The antigravity worker cannot substitute host work: all host execution tools are denied and the guard rejects a stray call.
+- The bridge's async jobs have no wall-clock limit. The worker prompt bounds the wait (`wait:true`, `timeout<=180`) and requires `stop_conversation` + `timeout` when the budget expires; the MCP call timeout is 240 s.
+- The bridge's own `result_summary` parser predates the real `stream-json` envelope (it leaves `result_summary` null); `bridgeOutcome()` in `lib/antigravity.js` reads `event:"result"` → `result.response` plus `text_delta`/`denied_actions` instead.
+- Prerequisite: `agy` installed and signed in, and the bridge path present. Discover with `mcp__antigravity-bridge__antigravity_list_models`; a missing bridge leaves dispatch working but `bridge_ready: false`.
+
 ## Model tools
 
 Super Agent sessions receive:
 
 | Tool | Purpose |
 | --- | --- |
-| `superagent_dispatch_task` | Create a worker conversation in a workspace and send it a brief. |
+| `superagent_dispatch_task` | Create a worker conversation in a workspace and send it a brief; `worker_kind` selects standard host work or the Antigravity bridge. |
 | `superagent_send_message` | Send a follow-up or answer to a worker. |
 | `superagent_list_workers` | List workers with live status. |
 | `superagent_worker_output` | Read a worker's latest output and recent progress. |
@@ -102,7 +151,7 @@ Super Agent sessions receive:
 | `superagent_list_conversations` | List all Super Agent and worker conversations. |
 | `superagent_pending_decision` | Register an inline pending decision (`create`), list open decisions (`list`, optionally including answered/retracted), record an answer (`resolve`), revise an open card in place (`update` with question/context/options; revision and history preserved), or withdraw an open card without answering (`retract` with a reason). The tool description and Super Agent prompt require decision-ready context (背景 / 问题, 收益, 风险, 成本, 门的类型, 推荐); the panel renders question and context as Markdown and sends the user's answer back as a user message. |
 
-Worker sessions receive `superagent_report_progress`, which records progress and relays a notice to the parent Super Agent immediately.
+Worker sessions receive `superagent_report_progress`, which records progress and relays a notice to the parent Super Agent immediately. Antigravity workers additionally receive `superagent_antigravity_result`, which records the structured bridge result, persists it on the worker, and relays one notice.
 
 Super Agent sessions are additionally **denied the built-in host-side tools**: shells and terminals (`bash`, `pwsh`, `terminal_*`), filesystem read/write/patch (`read`, `write`, `edit`, `apply_patch`, `str_replace_editor`, `read_image`), search (`glob`, `grep`), background jobs (`job_*`), web (`web_search`, `web_fetch`), host/plugin/runtime inspection (`working_directory`, `load_workspace_dependencies`, `plugin_manager`, `cordis_inspect_*`, `create_worktree`), session-log inspection (`session_*`), scheduling (`schedule_*`), skill loading (`skill`), presentation (`present`), question cards (`ask_user_question`), and one-shot delegation (`subagent`, `subagent_fork`, `workflow`, `ralph`, team tools). Planning-only tools (`todo_write`, goal tools, `exit_plan_mode`) remain. The deny list is applied one name at a time and retried on `tools/change`, so it holds regardless of when a preset registers a tool.
 
@@ -111,7 +160,8 @@ Super Agent sessions are additionally **denied the built-in host-side tools**: s
 ```
 index.js                  Host entry: services, Session hooks, HTTP routes
 lib/orchestrator.js       Conversations, workspaces, dispatch, progress relay
-lib/state.js              Atomic JSON catalog (workspaces, per-worker tags, theme registry) and bounded progress log
+lib/antigravity.js        Antigravity bridge MCP registration, worker-kind policy, result normalization
+lib/state.js              Atomic JSON catalog (workspaces, per-worker tags, theme registry, Antigravity results) and bounded progress log
 lib/pending.js            Atomic pending-decision queue (revision history + retraction)
 lib/api.js                Same-origin panel API
 lib/billing.js            Account balance, Platform per-key spend, local 24-hour tokens
@@ -178,7 +228,7 @@ the rest of the panel polls.
 The Host half uses the live Harness services `agents`, `sessionController`, `workspaceRegistry`, `systemPrompt`, `tools`, and `webServer`. It decorates an Agent when its Session belongs to the catalog:
 
 - Super Agent: a fixed orchestrator prompt and eleven tools, registered on the Agent's scoped `tools` and `systemPrompt`; the built-in one-shot `subagent`, `workflow`, and teammate tools are denied so delegation stays on the tracked worker path.
-- Worker: a worker prompt and `superagent_report_progress`.
+- Worker: a worker prompt and `superagent_report_progress`; an Antigravity worker uses the Antigravity prompt, the bridge MCP tools, and `superagent_antigravity_result`, with every host tool denied.
 
 Worker progress is observed two ways:
 
@@ -195,7 +245,7 @@ The Client half uses the public Client services `sessions`, `uiWorkspace`, `slot
 node --test test/*.test.js
 ```
 
-The suite covers the state store (including tag normalization and persistence, theme registry persistence), the pending-decision store, dispatch/workspace/progress orchestration (including theme reuse, explicit new workspaces, justification enforcement, registry persistence, inventory grouping, description-to-theme suggestion, and guarded reversible retirement), HTTP authorization and routes (including pending create/list/update/retract/resolve, worker tag set/list, workspace/theme inventory+assignment, and answer delivery), the Client's pure transcript/grouping/registration logic, worker count derivation, tag filter any-of semantics and persistence, deterministic tag colours, turn-ownership mapping and turn-rail marker decoration, rail section ordering and collapse persistence, progress-summary grouping per workspace with latest-report selection and secret redaction, the 48-hour window including its 47h59m/48h01m boundaries and hidden-item count, the project-level sentence and project dialog Markdown, item aggregation across same-title, same-identifier, and similar-title conversations, the uncapped fill-the-rail layout, the contributed-section renderer, its row tones and its read-only dialog, the optional private-module loader (absent leaves the plugin unchanged, a broken module fails loud), and that no surface selects a conversation, the inline pending card with revision/retracted states and its Markdown question/context (plus the plain-text fallback), the decision-ready guidance sections, tag chips/editor, the turn legend, and the header widget's balance/usage folding, fallback, and formatting. It uses in-process fakes and temporary directories; no model or live Session is needed.
+The suite covers the state store (including tag normalization and persistence, theme registry persistence), the pending-decision store, the Antigravity bridge wiring (exact MCP descriptor, collision-safe mcp-manager registration, a live stdio initialize/tools-list handshake, real `stream-json` result extraction, denial/failure/timeout mapping, worker-kind selection and host-tool isolation), dispatch/workspace/progress orchestration (including theme reuse, explicit new workspaces, justification enforcement, registry persistence, inventory grouping, description-to-theme suggestion, and guarded reversible retirement), HTTP authorization and routes (including pending create/list/update/retract/resolve, worker tag set/list, workspace/theme inventory+assignment, and answer delivery), the Client's pure transcript/grouping/registration logic, worker count derivation, tag filter any-of semantics and persistence, deterministic tag colours, turn-ownership mapping and turn-rail marker decoration, rail section ordering and collapse persistence, progress-summary grouping per workspace with latest-report selection and secret redaction, the 48-hour window including its 47h59m/48h01m boundaries and hidden-item count, the project-level sentence and project dialog Markdown, item aggregation across same-title, same-identifier, and similar-title conversations, the uncapped fill-the-rail layout, the contributed-section renderer, its row tones and its read-only dialog, the optional private-module loader (absent leaves the plugin unchanged, a broken module fails loud), and that no surface selects a conversation, the inline pending card with revision/retracted states and its Markdown question/context (plus the plain-text fallback), the decision-ready guidance sections, tag chips/editor, the turn legend, and the header widget's balance/usage folding, fallback, and formatting. It uses in-process fakes and temporary directories; no model or live Session is needed.
 
 ## 余额与 24 小时用量（标题栏状态组件）
 
