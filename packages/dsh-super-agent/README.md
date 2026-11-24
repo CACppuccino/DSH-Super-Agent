@@ -95,6 +95,21 @@ Note the difference from the `subagent` tool: `list_subagent_models` / the `suba
 
 The worker briefs Antigravity through the `antigravity-bridge` MCP server, waits or polls, then calls `superagent_antigravity_result` with `status` (`completed | blocked | failed | timeout | stopped`), `summary`, `artifacts[{path, description?}]`, `evidence[]`, `errors[]`, and the raw bridge status. The plugin normalizes that into one result — parsing the real `agy --output-format stream-json` envelope, lifting `denied_actions` to `blocked`, and mapping a still-running job to `timeout` — and relays exactly one notice to the Super Agent. `superagent_worker_output` returns it under `antigravity_result`; the worker's final assistant message is relayed as usual. A blocked result maps the worker to `needs_input`; failed/timeout map to `failed`.
 
+### Dispatching an antigravity worker
+
+Pass `worker_kind: "antigravity"` in the ordinary dispatch call; everything else (theme, workspace, provider/model) works as usual:
+
+```json
+{
+  "title": "Summarize tun-gateway docs",
+  "prompt": "List the files in /Users/mike/Projects/tun-gateway/docs and summarize README.md in 3 bullets. Read-only: do not modify anything.",
+  "theme": "quant-research",
+  "worker_kind": "antigravity"
+}
+```
+
+The dispatch result echoes `worker_kind` and adds `bridge_ready` (all six bridge tools registered). A worker can also be dispatched without `worker_kind`; that keeps the historical standard host-tool worker.
+
 ### MCP wiring
 
 The Host's `mcp-manager` (mounted by `dsh-web-app`) mounts one `dsh-mcp-client` instance per configured or plugin-registered server. The Super Agent plugin registers the bridge for its own lifetime in `index.js` (`registerAntigravityBridge` in `lib/antigravity.js`):
@@ -132,6 +147,52 @@ The equivalent static configuration (profile-wide, independent of this plugin) i
 - The bridge's async jobs have no wall-clock limit. The worker prompt bounds the wait (`wait:true`, `timeout<=180`) and requires `stop_conversation` + `timeout` when the budget expires; the MCP call timeout is 240 s.
 - The bridge's own `result_summary` parser predates the real `stream-json` envelope (it leaves `result_summary` null); `bridgeOutcome()` in `lib/antigravity.js` reads `event:"result"` → `result.response` plus `text_delta`/`denied_actions` instead.
 - Prerequisite: `agy` installed and signed in, and the bridge path present. Discover with `mcp__antigravity-bridge__antigravity_list_models`; a missing bridge leaves dispatch working but `bridge_ready: false`.
+
+### Read-only default and pending write mode
+
+The default and current deployment is **read-only**:
+
+- the worker prompt instructs Antigravity not to create, modify, delete, or rename anything unless the brief explicitly authorizes it;
+- the bridge runs `agy --print` **without** `--dangerously-skip-permissions`, so actions that need permission review are auto-denied by headless mode (verified: `write_file` was denied immediately, no file created, no hang, `denied_actions` in the result);
+- `~/.gemini/antigravity-cli/settings.json` has no write allow-rule and no trusted workspace for the e2e project; no permissions or trust settings were changed by this integration.
+
+**Write mode is deliberately not enabled.** Whether to enable writes — the explicit B/C write-mode decision — is still pending with the user. Do not turn on `--dangerously-skip-permissions`, add `permissions.allow` rules, or mark a project trusted until that choice is made. The normalized result already distinguishes this case: a denied write becomes `status: "blocked"` with a permission error.
+
+### Result schema
+
+`superagent_antigravity_result` (Antigravity workers only) produces and persists:
+
+```json
+{
+  "ok": true,
+  "status": "completed",
+  "summary": "concise answer or outcome",
+  "artifacts": [{ "path": "/abs/path", "description": "what changed" }],
+  "evidence": ["bridge job: agy-...", "conversation: ...", "transcript: /Users/mike/.antigravity-bridge/logs/agy-....stdout.jsonl"],
+  "errors": [],
+  "jobId": "agy-20261124-031736-352b42",
+  "conversationId": "d3206059-25fd-44ad-9a58-c272fad68bfb",
+  "project": "/Users/mike/Projects/QuantResearch",
+  "bridge": { "status": "completed", "exitCode": 0, "eventsCount": 62 }
+}
+```
+
+Status values: `completed` (worker → `waiting`), `blocked` (→ `needs_input`, e.g. permission denied), `failed`/`timeout` (→ `failed`), `stopped` (→ `stopped`). `summary`/`status` are required; when the raw `bridge_status` is supplied, the plugin extracts the final response, denials, and transcript paths. The result is returned by `superagent_worker_output` as `antigravity_result` and carried in the panel state.
+
+### Logs and job IDs
+
+- Job id: `agy-YYYYMMDD-HHMMSS-<hex6>`; the Antigravity conversation id is reported alongside it.
+- Bridge catalog: `~/.antigravity-bridge/jobs.json` (or `$AGY_BRIDGE_STATE_DIR/jobs.json`).
+- Per-job transcript: `~/.antigravity-bridge/logs/<job_id>.stdout.jsonl` (stream-json events, including the final `event:"result"`), stderr beside it as `.stderr.log`. The transcript path is included in `result.evidence`.
+- Worker record and normalized result: `~/.dsh/state/dsh-super-agent/state.json`; the worker Session log is under `~/.dsh/sessions/`.
+- Inspect with `mcp__antigravity-bridge__antigravity_get_status` / `..._list_conversations`, or `superagent_worker_output` from the Super Agent.
+
+### Rollback / uninstall
+
+- Disable or remove the `@local/dsh-super-agent` bundle/profile plugin: disposing the plugin disposes its MCP registration, and the bridge tools disappear with it. No profile config needs editing.
+- Code rollback: `git revert 5d9d1ce` in the source repository and sync the installed package (or remove `lib/antigravity.js` and `test/antigravity.test.js` and revert its three modified files).
+- If you chose the static `mcp-manager` configuration instead, delete `servers.antigravity-bridge` from the profile patch.
+- Optional data cleanup: `~/.antigravity-bridge` holds only the job catalog and logs; delete it to discard bridge history. Do not change `~/.gemini/antigravity-cli/settings.json` unless write mode is explicitly approved.
 
 ## Model tools
 
