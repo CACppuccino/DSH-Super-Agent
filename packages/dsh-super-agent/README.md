@@ -142,21 +142,21 @@ The equivalent static configuration (profile-wide, independent of this plugin) i
 ### Safety and limits
 
 - Antigravity runs headless (`agy --print`). The bridge does **not** pass `--dangerously-skip-permissions`: actions that need permission review (for example `write_file` outside a trusted workspace) are auto-denied, arrive in `result.denied_actions`, and the plugin reports `blocked`; the run does not hang.
-- Read-only commands (listing, reading) run unattended; the worker prompt defaults every run to read-only and requires explicit authorization in the brief for writes.
+- Read-only commands (listing, reading) run unattended; write mode is not enabled (decision A), so mutating actions are auto-denied rather than authorized by a brief.
 - The antigravity worker cannot substitute host work: all host execution tools are denied and the guard rejects a stray call.
 - The bridge's async jobs have no wall-clock limit. The worker prompt bounds the wait (`wait:true`, `timeout<=180`) and requires `stop_conversation` + `timeout` when the budget expires; the MCP call timeout is 240 s.
 - The bridge's own `result_summary` parser predates the real `stream-json` envelope (it leaves `result_summary` null); `bridgeOutcome()` in `lib/antigravity.js` reads `event:"result"` → `result.response` plus `text_delta`/`denied_actions` instead.
 - Prerequisite: `agy` installed and signed in, and the bridge path present. Discover with `mcp__antigravity-bridge__antigravity_list_models`; a missing bridge leaves dispatch working but `bridge_ready: false`.
 
-### Read-only default and pending write mode
+### Read-only default (write mode decision A)
 
-The default and current deployment is **read-only**:
+The default and current deployment is **read-only (decision A, confirmed)**:
 
-- the worker prompt instructs Antigravity not to create, modify, delete, or rename anything unless the brief explicitly authorizes it;
+- the worker prompt instructs Antigravity not to create, modify, delete, or rename anything without explicit authorization; write mode is off, so headless mode still auto-denies such actions;
 - the bridge runs `agy --print` **without** `--dangerously-skip-permissions`, so actions that need permission review are auto-denied by headless mode (verified: `write_file` was denied immediately, no file created, no hang, `denied_actions` in the result);
 - `~/.gemini/antigravity-cli/settings.json` has no write allow-rule and no trusted workspace for the e2e project; no permissions or trust settings were changed by this integration.
 
-**Write mode is deliberately not enabled.** Whether to enable writes — the explicit B/C write-mode decision — is still pending with the user. Do not turn on `--dangerously-skip-permissions`, add `permissions.allow` rules, or mark a project trusted until that choice is made. The normalized result already distinguishes this case: a denied write becomes `status: "blocked"` with a permission error.
+**Write mode is decision A — read-only, confirmed by the user.** Do not turn on `--dangerously-skip-permissions`, add `permissions.allow` rules, or mark a project trusted. The normalized result already distinguishes this case: a denied write becomes `status: "blocked"` with a permission error.
 
 ### Result schema
 
