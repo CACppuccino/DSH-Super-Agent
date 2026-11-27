@@ -1,0 +1,32 @@
+# Dependencies and build state — never part of a commit. The installer copies
+# the three packages into $DSH_HOME at install time, so no node_modules or
+# vendored copy belongs here.
+node_modules/
+vendor/
+dist/
+build/
+*.tgz
+*.log
+.npm/
+.pnpm-store/
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Editors
+.vscode/
+.idea/
+*.swp
+
+# Local private modules for dsh-super-agent — deployment-specific code that
+# must never reach this repository. The plugin looks for `private/` next to the
+# installed package; point a checkout at the real module with a symlink.
+packages/dsh-super-agent/private
+
+# Editing-session backups and patch residue — local only.
+*.bak
+*.bak-*
+*.orig
+*.rej
