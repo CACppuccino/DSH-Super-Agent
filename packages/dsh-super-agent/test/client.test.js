@@ -1448,3 +1448,223 @@ test('contributed sections render their items, error, empty state, and a read-on
   })
   assert.equal(railSectionsOf(bare).length, 3)
 })
+
+/** A DOM node stand-in: `matches` maps a selector to the node `closest` returns. */
+function fakeNode(options = {}) {
+  const matches = options.matches || {}
+  const attributes = options.attributes || {}
+  return {
+    textContent: options.textContent,
+    getAttribute(name) { return Object.hasOwn(attributes, name) ? attributes[name] : null },
+    closest(selector) { return Object.hasOwn(matches, selector) ? matches[selector] : null },
+  }
+}
+
+test('only a whole-token absolute path becomes a file link', async () => {
+  const { isFilePathToken, resourcePathOf } = (await loadPlugin()).__internals
+  assert.equal(isFilePathToken('/Users/didi/Project/workspace/商机判重与融合/sim_fusion_1126_county_stats.xlsx'), true)
+  assert.equal(isFilePathToken('/tmp/report.md'), true)
+  assert.equal(isFilePathToken('/'), false)
+  assert.equal(isFilePathToken(''), false)
+  assert.equal(isFilePathToken(undefined), false)
+  assert.equal(isFilePathToken('report.md'), false, 'a relative path names no host file')
+  assert.equal(isFilePathToken('/Users/a report.md'), false, 'whitespace means the token is not one path')
+  assert.equal(isFilePathToken('cat /Users/a/report.md'), false, 'a command is not a path')
+
+  assert.equal(resourcePathOf('dsh-resource://file/session/s%3A1/Users/didi/%E6%8A%A5%E5%91%8A.md'), '/Users/didi/报告.md')
+  assert.equal(resourcePathOf('dsh-resource://file/session/s1/'), '/')
+  assert.equal(resourcePathOf('https://example.com/a.md'), undefined)
+  assert.equal(resourcePathOf(undefined), undefined)
+})
+
+test('a click target resolves to its file path from every rendering the panel shows', async () => {
+  const { filePathOfTarget } = (await loadPlugin()).__internals
+  const path = '/Users/didi/Project/workspace/商机判重与融合/sim_fusion_1126_county_stats.xlsx'
+
+  const mention = fakeNode({ attributes: { title: path } })
+  mention.closest = (selector) => (selector === 'button[class*="_fileMention_"]' ? mention : null)
+  assert.equal(filePathOfTarget(mention), path, 'the stock chat file mention names its file in `title`')
+
+  const code = fakeNode({ textContent: `  ${path}\n` })
+  code.closest = (selector) => (selector === 'code' ? code : null)
+  assert.equal(filePathOfTarget(code), path, 'an inline code span holding one path is a link')
+
+  const fenced = fakeNode({ textContent: path, matches: { pre: {} } })
+  fenced.closest = (selector) => (selector === 'code' ? fenced : selector === 'pre' ? {} : null)
+  assert.equal(filePathOfTarget(fenced), undefined, 'a path inside a fenced block stays text')
+
+  const anchor = fakeNode({ attributes: { href: 'dsh-resource://file/session/s1/Users/didi/a.md' } })
+  anchor.closest = (selector) => (selector === 'a[href^="dsh-resource://file/"]' ? anchor : null)
+  assert.equal(filePathOfTarget(anchor), '/Users/didi/a.md')
+
+  const marked = fakeNode({ attributes: { 'data-sa-file-path': path } })
+  marked.closest = (selector) => (selector === '[data-sa-file-path]' ? marked : null)
+  assert.equal(filePathOfTarget(marked), path)
+
+  const inPreview = fakeNode({ attributes: { 'data-sa-file-path': path } })
+  inPreview.closest = (selector) => (selector === '.sa-preview' ? {} : selector === '[data-sa-file-path]' ? inPreview : null)
+  assert.equal(filePathOfTarget(inPreview), undefined, 'the preview pane is reading material, not a launch target')
+
+  assert.equal(filePathOfTarget(null), undefined)
+  assert.equal(filePathOfTarget({}), undefined, 'a target without closest() is ignored')
+})
+
+test('a click opens, a right click menus, and nothing else is consumed', async () => {
+  const { handleFileLinkEvent } = (await loadPlugin()).__internals
+  const path = '/Users/didi/Project/workspace/report.md'
+  const target = fakeNode({ attributes: { title: path } })
+  target.closest = (selector) => (selector === 'button[class*="_fileMention_"]' ? target : null)
+  const opened = []
+  const menued = []
+  const actions = { open: (value) => opened.push(value), menu: (...args) => menued.push(args) }
+  const eventOf = () => ({ prevented: 0, stopped: 0, clientX: 32, clientY: 64, preventDefault() { this.prevented += 1 }, stopPropagation() { this.stopped += 1 } })
+
+  const click = eventOf()
+  assert.equal(handleFileLinkEvent(target, click, actions, 'click'), true)
+  assert.deepEqual(opened, [path])
+  assert.equal(click.prevented, 1)
+  assert.equal(click.stopped, 1)
+
+  const menu = eventOf()
+  assert.equal(handleFileLinkEvent(target, menu, actions, 'contextmenu'), true)
+  assert.equal(JSON.stringify(menued), JSON.stringify([[path, 32, 64]]))
+  assert.equal(menu.prevented, 1)
+
+  const plain = fakeNode()
+  const ignored = eventOf()
+  assert.equal(handleFileLinkEvent(plain, ignored, actions, 'click'), false)
+  assert.equal(ignored.prevented, 0, 'an ordinary click is left to the view')
+  assert.deepEqual(opened, [path])
+  assert.equal(JSON.stringify(menued), JSON.stringify([[path, 32, 64]]))
+})
+
+test('the panel asks the host to open a path and reports the refusal verbatim', async () => {
+  const { requestHostOpen } = (await loadPlugin()).__internals
+  const requests = []
+  const fetchOk = async (url, init) => {
+    requests.push({ url, init })
+    return { ok: true, status: 200, json: async () => ({ ok: true, path: '/Users/a.md' }) }
+  }
+  const opened = await requestHostOpen('/Users/a.md', 'open', { fetch: fetchOk })
+  assert.equal(opened.ok, true)
+  assert.equal(requests[0].url, '/superagent/api/open')
+  assert.equal(requests[0].init.method, 'POST')
+  assert.equal(requests[0].init.headers['x-superagent-request'], '1', 'the route keeps its same-origin marker')
+  assert.deepEqual(JSON.parse(requests[0].init.body), { path: '/Users/a.md' })
+
+  await requestHostOpen('/Users/a.md', 'reveal', { fetch: fetchOk })
+  assert.deepEqual(JSON.parse(requests[1].init.body), { path: '/Users/a.md', action: 'reveal' })
+
+  const refused = await requestHostOpen('/etc/passwd', 'open', {
+    fetch: async () => ({ ok: false, status: 403, json: async () => ({ ok: false, code: 'outside-roots', error: 'outside the roots' }) }),
+  })
+  assert.equal(refused.ok, false)
+  assert.equal(refused.code, 'outside-roots')
+  assert.equal(refused.error, 'outside the roots')
+
+  const broken = await requestHostOpen('/Users/a.md', 'open', {
+    fetch: async () => ({ ok: false, status: 500, json: async () => { throw new Error('not json') } }),
+  })
+  assert.equal(broken.code, 'http-500')
+  assert.equal(broken.error, 'HTTP 500')
+
+  const offline = await requestHostOpen('/Users/a.md', 'open', { fetch: async () => { throw new Error('Failed to fetch') } })
+  assert.equal(offline.code, 'network')
+  assert.match(offline.error, /Failed to fetch/)
+
+  const noFetch = await requestHostOpen('/Users/a.md', 'open', { fetch: null })
+  assert.equal(noFetch.code, 'no-fetch')
+})
+
+test('a host without the open route still opens through the stock session remote', async () => {
+  const { stockOpenPath } = (await loadPlugin()).__internals
+  const calls = []
+  const ctx = {
+    get: (name) => name === 'remote'
+      ? { session: { openWorkspacePath: async (request) => { calls.push(request); return { ok: true, value: { opened: true } } } } }
+      : undefined,
+  }
+  const missingRoute = { ok: false, code: 'http-404', error: 'HTTP 404' }
+  const stockOpened = await stockOpenPath(ctx, '/Users/a.md', 'open', missingRoute)
+  assert.equal(stockOpened.ok, true)
+  assert.equal(JSON.stringify(calls), JSON.stringify([{ path: '/Users/a.md' }]))
+  const revealed = await stockOpenPath(ctx, '/Users/a.md', 'reveal', missingRoute)
+  assert.equal(revealed.ok, true)
+  assert.equal(JSON.stringify(calls[1]), JSON.stringify({ path: '/Users/a.md', action: 'reveal' }))
+
+  const refused = { ok: false, code: 'outside-roots', error: 'nope' }
+  assert.equal(await stockOpenPath(ctx, '/Users/a.md', 'open', refused), refused, 'a real refusal is not retried')
+
+  const stockFailure = {
+    get: () => ({ session: { openWorkspacePath: async () => ({ ok: false, error: { code: 'gateway/internal', message: 'path open failed' } }) } }),
+  }
+  const failed = await stockOpenPath(stockFailure, '/Users/a.md', 'open', missingRoute)
+  assert.equal(failed.ok, false)
+  assert.equal(failed.code, 'stock')
+  assert.equal(failed.error, 'path open failed')
+
+  const thrown = { get: () => ({ session: { openWorkspacePath: async () => { throw new Error('carrier offline') } } }) }
+  assert.match((await stockOpenPath(thrown, '/Users/a.md', 'open', missingRoute)).error, /carrier offline/)
+
+  assert.equal(await stockOpenPath({ get: () => undefined }, '/Users/a.md', 'open', missingRoute), missingRoute)
+  assert.equal(await stockOpenPath(undefined, '/Users/a.md', 'open', missingRoute), missingRoute)
+})
+
+test('every opener refusal becomes one localized reason for the toast', async () => {
+  const { openFailureText } = (await loadPlugin()).__internals
+  const keys = {
+    'not-absolute': 'fileOpenErrorAbsolute',
+    'not-found': 'fileOpenErrorMissing',
+    forbidden: 'fileOpenErrorDenied',
+    'outside-roots': 'fileOpenErrorOutside',
+    'launch-failed': 'fileOpenErrorLaunch',
+    'unsupported-platform': 'fileOpenErrorUnsupported',
+    unavailable: 'fileOpenErrorUnsupported',
+    'no-fetch': 'fileOpenErrorUnsupported',
+    'bad-request': 'fileOpenErrorBadRequest',
+    network: 'fileOpenErrorNetwork',
+  }
+  for (const [code, key] of Object.entries(keys)) {
+    assert.equal(openFailureText((value) => value, { code }), key, code)
+  }
+  assert.equal(openFailureText((value) => value, { code: 'http-500', error: 'boom' }), 'boom')
+  assert.equal(openFailureText((value) => value, { code: 'http-500' }), 'fileOpenErrorUnknown')
+  assert.equal(openFailureText((value) => value, undefined), 'fileOpenErrorUnknown')
+})
+
+test('the file menu offers open, reveal, copy, and preview in that order', async () => {
+  const plugin = await loadPlugin()
+  const { FileMenu } = plugin.__internals
+  const node = FileMenu({ t: (key) => key, menu: { path: '/Users/didi/Project/workspace/report.xlsx', x: 10, y: 20 }, onClose() {}, onPick() {} })
+  assert.equal(node.props.role, 'menu')
+  assert.equal(node.props.className, 'sa-file-menu')
+  const [, items] = node.children
+  const ids = items.map((item) => item.props['data-sa-file-action'])
+  assert.equal(ids.join(','), 'open,reveal,copy,preview')
+  assert.equal(items.map((item) => item.props.role).join(','), 'menuitem,menuitem,menuitem,menuitem')
+  assert.equal(items.map((item) => item.children[0]).join(','),
+    'fileMenuOpen,fileMenuRevealManager,fileMenuCopyPath,fileMenuPreview')
+  assert.equal(node.children[0].props.title, '/Users/didi/Project/workspace/report.xlsx')
+  assert.equal(node.children[0].children[0], 'report.xlsx')
+})
+
+test('both dictionaries carry the open, reveal, and copy copy', async () => {
+  const plugin = await loadPlugin()
+  const registered = []
+  plugin.apply({
+    effect(callback) { callback(); return () => {} },
+    locale: { register(namespace, dictionaries) { registered.push(dictionaries) }, bind() { return (key) => key } },
+    slots: { inject(name, callback) { callback(); return () => {} }, register() { return () => {} } },
+  })
+  const { zh, en } = registered[0]
+  assert.equal(zh.fileOpenFailed, '打开失败：{error}')
+  assert.equal(zh.fileMenuOpen, '打开文件')
+  assert.equal(zh.fileMenuRevealFinder, '在 Finder 中显示')
+  assert.equal(zh.fileMenuCopyPath, '复制路径')
+  assert.equal(zh.copyPathDone, '已复制路径')
+  assert.equal(en.fileOpenFailed, 'Open failed: {error}')
+  assert.equal(en.fileMenuOpen, 'Open file')
+  assert.equal(en.fileMenuRevealFinder, 'Reveal in Finder')
+  assert.equal(en.fileMenuCopyPath, 'Copy path')
+  for (const key of Object.keys(zh)) assert.ok(Object.hasOwn(en, key), `en is missing ${key}`)
+})

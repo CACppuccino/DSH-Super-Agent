@@ -113,6 +113,254 @@ window.__ModuleLoader__.load({
       return `dsh-resource://file/session/${encodeSegment(sessionId)}/${encodedPath}`
     }
 
+    // ---- opening a file on the Host desktop -------------------------------
+    // A webview has no "open with the default application" entry in its own
+    // context menu, so the panel supplies both halves itself: the click that
+    // asks the Host to launch the file, and a menu of its own on right click.
+
+    // One link is one whole token: no whitespace, so a path quoted inside a
+    // command stays inert, and no quote or shell characters, so a Markdown
+    // code span that merely mentions a path is not mistaken for a link.
+    const FILE_PATH_TOKEN = /^\/[^\s"'`<>|]+$/
+
+    /** Whether one text token names an absolute host path. */
+    function isFilePathToken(value) {
+      const text = value === undefined || value === null ? '' : String(value)
+      return text.length > 1 && FILE_PATH_TOKEN.test(text)
+    }
+
+    /** The absolute path inside a `dsh-resource://file/session/<id>/<path>` address, or undefined. */
+    function resourcePathOf(address) {
+      const text = address === undefined || address === null ? '' : String(address)
+      const match = /^dsh-resource:\/\/file\/session\/([^/]+)\/(.*)$/.exec(text)
+      if (match === null) return undefined
+      try {
+        return '/' + match[2].split('/').map((segment) => decodeURIComponent(segment)).join('/')
+      } catch {
+        return undefined
+      }
+    }
+
+    /**
+     * The path a click or context menu landed on, or undefined.
+     *
+     * Four renderings name a file: the panel's own `data-sa-file-path` marker,
+     * the stock chat's file-mention button, a `dsh-resource://file/` anchor,
+     * and an inline code span whose whole text is one path. The preview pane is
+     * excluded: a path inside it is reading and editing material, not a launch
+     * action.
+     * @param {unknown} target The event target.
+     * @returns {string|undefined} The absolute path, when the target names one.
+     */
+    function filePathOfTarget(target) {
+      if (target === null || target === undefined) return undefined
+      if (typeof target.closest !== 'function') return undefined
+      if (target.closest('.sa-preview') !== null) return undefined
+      const explicit = target.closest('[data-sa-file-path]')
+      if (explicit !== null) {
+        const value = explicit.getAttribute('data-sa-file-path')
+        if (isFilePathToken(value)) return String(value)
+      }
+      const mention = target.closest('button[class*="_fileMention_"]')
+      if (mention !== null) {
+        const value = mention.getAttribute('title')
+        if (isFilePathToken(value)) return String(value)
+      }
+      const link = target.closest('a[href^="dsh-resource://file/"]')
+      if (link !== null) {
+        const value = resourcePathOf(link.getAttribute('href'))
+        if (value !== undefined) return value
+      }
+      const code = target.closest('code')
+      if (code !== null && code.closest('pre') === null) {
+        const text = code.textContent === undefined || code.textContent === null ? '' : String(code.textContent)
+        const trimmed = text.trim()
+        if (isFilePathToken(trimmed)) return trimmed
+      }
+      return undefined
+    }
+
+    /**
+     * Route one panel click or context menu that landed on a file link.
+     *
+     * Exists as its own function so the delegated listeners stay thin and the
+     * routing is testable without a live view.
+     * @param {unknown} target The event target.
+     * @param {{ preventDefault: Function, stopPropagation: Function, clientX?: number, clientY?: number }} event The DOM event.
+     * @param {{ open: Function, menu: Function }} actions Panel handlers.
+     * @param {'click'|'contextmenu'} kind Which gesture arrived.
+     * @returns {boolean} Whether the event named a file and was consumed.
+     */
+    function handleFileLinkEvent(target, event, actions, kind) {
+      const path = filePathOfTarget(target)
+      if (path === undefined) return false
+      event.preventDefault()
+      event.stopPropagation()
+      if (kind === 'contextmenu') actions.menu(path, event.clientX || 0, event.clientY || 0)
+      else actions.open(path)
+      return true
+    }
+
+    /** The reason copy for one opener refusal, localized by the panel. */
+    const OPEN_ERROR_KEYS = {
+      'bad-request': 'fileOpenErrorBadRequest',
+      'not-absolute': 'fileOpenErrorAbsolute',
+      'not-found': 'fileOpenErrorMissing',
+      forbidden: 'fileOpenErrorDenied',
+      'outside-roots': 'fileOpenErrorOutside',
+      'launch-failed': 'fileOpenErrorLaunch',
+      'unsupported-platform': 'fileOpenErrorUnsupported',
+      unavailable: 'fileOpenErrorUnsupported',
+      'no-fetch': 'fileOpenErrorUnsupported',
+      network: 'fileOpenErrorNetwork',
+      stock: 'fileOpenErrorLaunch',
+    }
+
+    /** One localized reason for an opener outcome. */
+    function openFailureText(t, outcome) {
+      const key = OPEN_ERROR_KEYS[outcome && outcome.code]
+      if (key !== undefined) return t(key)
+      const error = outcome && outcome.error !== undefined ? String(outcome.error) : ''
+      return error.length > 0 ? error : t('fileOpenErrorUnknown')
+    }
+
+    /** The browser's platform family, used only to name the file manager. */
+    function hostPlatform() {
+      try {
+        const value = typeof navigator === 'undefined' ? '' : String(navigator.platform || navigator.userAgent || '')
+        if (/mac/i.test(value)) return 'darwin'
+      } catch {
+        // A missing navigator keeps the generic file-manager label.
+      }
+      return 'other'
+    }
+
+    /**
+     * Ask the Host to hand one path to the desktop.
+     * @param {string} path Absolute path as the panel displays it.
+     * @param {'open'|'reveal'} action Default application or file-manager selection.
+     * @param {{ fetch?: Function, api?: string }} [options] Injected transport, for tests.
+     * @returns {Promise<{ ok: true } | { ok: false, code: string, error: string }>} The outcome.
+     */
+    async function requestHostOpen(path, action, options = {}) {
+      const fetchFn = options.fetch !== undefined
+        ? options.fetch
+        : (typeof fetch === 'function' ? fetch : undefined)
+      if (typeof fetchFn !== 'function') return { ok: false, code: 'no-fetch', error: 'fetch is unavailable' }
+      const base = typeof options.api === 'string' ? options.api : API
+      let response
+      try {
+        response = await fetchFn(`${base}/open`, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { ...REQUEST_HEADER, 'content-type': 'application/json' },
+          body: JSON.stringify(action === 'reveal' ? { path, action: 'reveal' } : { path }),
+        })
+      } catch (error) {
+        return { ok: false, code: 'network', error: error && error.message ? error.message : String(error) }
+      }
+      const payload = await response.json().catch(() => undefined)
+      if (response.ok === true && payload !== undefined && payload !== null && payload.ok === true) return { ok: true }
+      const code = payload !== undefined && payload !== null && typeof payload.code === 'string' && payload.code.length > 0
+        ? payload.code
+        : `http-${response.status}`
+      const error = payload !== undefined && payload !== null && typeof payload.error === 'string' && payload.error.length > 0
+        ? payload.error
+        : `HTTP ${response.status}`
+      return { ok: false, code, error }
+    }
+
+    /**
+     * Open through the stock Session remote.
+     *
+     * The Harness mounts one native opener of its own (`session.openWorkspacePath`),
+     * so a Host that predates this panel's route still opens the file instead of
+     * reporting a missing endpoint. Only a missing route falls back.
+     * @param {object} ctx Client plugin context carrying the `remote` service.
+     * @param {string} path Absolute path.
+     * @param {'open'|'reveal'} action Default application or file-manager selection.
+     * @param {{ ok: false, code: string, error: string }} failure The route's own refusal.
+     * @returns {Promise<{ ok: true } | { ok: false, code: string, error: string }>} The outcome.
+     */
+    async function stockOpenPath(ctx, path, action, failure) {
+      if (failure.code !== 'http-404' && failure.code !== 'unavailable') return failure
+      let session
+      try {
+        // Reading a namespace property on a context that did not declare the
+        // inject throws, so the lookup and the access share one guard.
+        const remote = ctx !== undefined && ctx !== null && typeof ctx.get === 'function' ? ctx.get('remote') : undefined
+        session = remote === undefined || remote === null ? undefined : remote.session
+      } catch {
+        session = undefined
+      }
+      if (session === undefined || session === null || typeof session.openWorkspacePath !== 'function') return failure
+      let result
+      try {
+        result = await session.openWorkspacePath(action === 'reveal' ? { path, action: 'reveal' } : { path })
+      } catch (error) {
+        return { ok: false, code: 'stock', error: error && error.message ? error.message : String(error) }
+      }
+      if (result !== undefined && result !== null && result.ok === true) return { ok: true }
+      const reason = result !== undefined && result !== null && result.error !== undefined
+        ? (result.error.message || result.error.code || 'open failed')
+        : 'open failed'
+      return { ok: false, code: 'stock', error: String(reason) }
+    }
+
+    /** How long one toast stays on screen. */
+    const TOAST_MS = 6000
+
+    /**
+     * The panel's own file menu.
+     *
+     * Renders every action the desktop can perform on one path, including the
+     * copy fallback that works where launching is refused.
+     */
+    function FileMenu({ t, menu, onClose, onPick }) {
+      React.useEffect(() => {
+        const onKey = (event) => { if (event.key === 'Escape') onClose() }
+        const onDown = (event) => {
+          const target = event.target
+          const inside = target !== null && target !== undefined && typeof target.closest === 'function'
+            && target.closest('.sa-file-menu') !== null
+          if (!inside) onClose()
+        }
+        window.addEventListener('keydown', onKey)
+        window.addEventListener('mousedown', onDown, true)
+        window.addEventListener('scroll', onClose, true)
+        return () => {
+          window.removeEventListener('keydown', onKey)
+          window.removeEventListener('mousedown', onDown, true)
+          window.removeEventListener('scroll', onClose, true)
+        }
+      }, [onClose])
+      const items = [
+        { id: 'open', label: t('fileMenuOpen') },
+        { id: 'reveal', label: hostPlatform() === 'darwin' ? t('fileMenuRevealFinder') : t('fileMenuRevealManager') },
+        { id: 'copy', label: t('fileMenuCopyPath') },
+        { id: 'preview', label: t('fileMenuPreview') },
+      ]
+      const width = 236
+      const viewportWidth = typeof window === 'undefined' ? 1024 : (window.innerWidth || 1024)
+      const viewportHeight = typeof window === 'undefined' ? 768 : (window.innerHeight || 768)
+      const left = Math.max(8, Math.min(menu.x, viewportWidth - width - 8))
+      const top = Math.max(8, Math.min(menu.y, viewportHeight - 22 * items.length - 46))
+      return h('div', {
+        className: 'sa-file-menu',
+        role: 'menu',
+        style: { left: `${left}px`, top: `${top}px`, width: `${width}px` },
+      },
+        h('div', { className: 'sa-file-menu-path', title: menu.path }, basename(menu.path)),
+        items.map((item) => h('button', {
+          key: item.id,
+          type: 'button',
+          role: 'menuitem',
+          className: 'sa-file-menu-item',
+          'data-sa-file-action': item.id,
+          onClick: () => onPick(item.id),
+        }, item.label)))
+    }
+
     /** Locale dictionaries; every visible string lives here. */
     const DICT = {
       zh: {
@@ -192,6 +440,25 @@ window.__ModuleLoader__.load({
         openInDsh: '在 DSH 中打开',
         previewUnsupported: '该类型不支持在面板内预览，可切换到侧栏打开。',
         openInSidebar: '在侧栏打开',
+        openFile: '用默认应用打开',
+        fileOpenFailed: '打开失败：{error}',
+        fileOpenErrorBadRequest: '路径无效',
+        fileOpenErrorAbsolute: '路径必须是绝对路径',
+        fileOpenErrorMissing: '文件不存在或已被移动',
+        fileOpenErrorDenied: '没有权限访问该路径',
+        fileOpenErrorOutside: '该路径不在允许打开的目录内',
+        fileOpenErrorLaunch: '系统无法用默认应用打开该文件',
+        fileOpenErrorUnsupported: '当前环境不支持打开本地文件',
+        fileOpenErrorNetwork: '与宿主连接失败',
+        fileOpenErrorUnknown: '未知错误',
+        fileMenuOpen: '打开文件',
+        fileMenuRevealFinder: '在 Finder 中显示',
+        fileMenuRevealManager: '在文件管理器中显示',
+        fileMenuCopyPath: '复制路径',
+        fileMenuPreview: '在面板中预览',
+        copyPathDone: '已复制路径',
+        copyPathFailed: '复制失败：{error}',
+        copyPathUnavailable: '浏览器不支持剪贴板',
         saveIdle: '已同步',
         saveSaving: '保存中…',
         saveSaved: '已保存',
@@ -378,6 +645,25 @@ window.__ModuleLoader__.load({
         openInDsh: 'Open in DSH',
         previewUnsupported: 'This file type cannot be previewed in the panel; open it in the sidebar.',
         openInSidebar: 'Open in sidebar',
+        openFile: 'Open with default app',
+        fileOpenFailed: 'Open failed: {error}',
+        fileOpenErrorBadRequest: 'Invalid path',
+        fileOpenErrorAbsolute: 'The path must be absolute',
+        fileOpenErrorMissing: 'The file is missing or was moved',
+        fileOpenErrorDenied: 'No permission to read that path',
+        fileOpenErrorOutside: 'The path is outside the directories this panel may open',
+        fileOpenErrorLaunch: 'The system could not open the file with its default app',
+        fileOpenErrorUnsupported: 'This host cannot open local files',
+        fileOpenErrorNetwork: 'The host connection failed',
+        fileOpenErrorUnknown: 'Unknown error',
+        fileMenuOpen: 'Open file',
+        fileMenuRevealFinder: 'Reveal in Finder',
+        fileMenuRevealManager: 'Reveal in file manager',
+        fileMenuCopyPath: 'Copy path',
+        fileMenuPreview: 'Preview in panel',
+        copyPathDone: 'Path copied',
+        copyPathFailed: 'Copy failed: {error}',
+        copyPathUnavailable: 'This browser exposes no clipboard',
         saveIdle: 'Synced',
         saveSaving: 'Saving…',
         saveSaved: 'Saved',
@@ -690,6 +976,22 @@ body[data-ds-dark-theme] .sa-root {
 .sa-notice .sa-notice-body { min-width: 0; }
 .sa-notice .sa-notice-summary { color: var(--dsw-alias-label-primary); font-weight: 560; }
 .sa-notice .sa-notice-text { margin-top: 2px; white-space: pre-wrap; overflow-wrap: anywhere; }
+/* The panel's own file menu and its failure toast. Both float above the
+   conversation so a right click or a refused launch never moves the layout. */
+.sa-file-menu { position: absolute; z-index: 50; display: flex; flex-direction: column; padding: 5px;
+  border-radius: 10px; border: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-elevated, var(--dsw-alias-bg-layer-1));
+  box-shadow: 0 10px 32px rgba(0, 0, 0, .22); }
+.sa-file-menu-path { padding: 4px 9px 6px; font-size: 11.5px; color: var(--dsw-alias-label-secondary);
+  border-bottom: 1px solid var(--dsw-alias-border-l1); margin-bottom: 4px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sa-file-menu-item { appearance: none; border: 0; background: transparent; color: inherit; font: inherit;
+  font-size: 12.5px; text-align: left; padding: 6px 9px; border-radius: 6px; cursor: pointer; }
+.sa-file-menu-item:hover, .sa-file-menu-item:focus-visible { background: var(--dsw-alias-bg-layer-2); outline: none; }
+.sa-toast { position: absolute; left: 50%; bottom: 22px; transform: translateX(-50%); z-index: 60;
+  max-width: min(560px, 82%); padding: 8px 14px; border-radius: 9px; font-size: 12.5px; line-height: 1.5;
+  color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-elevated, var(--dsw-alias-bg-layer-1));
+  border: 1px solid var(--dsw-alias-border-l1); box-shadow: 0 10px 30px rgba(0, 0, 0, .22); overflow-wrap: anywhere; }
+.sa-toast[data-tone="error"] { border-color: var(--dsw-alias-state-error-primary); color: var(--dsw-alias-state-error-primary); }
 .sa-tool { width: 100%; max-width: 780px; margin: 0 auto; border: 1px solid var(--dsw-alias-border-l1);
   border-radius: 9px; background: var(--dsw-alias-bg-layer-1); padding: 7px 10px; font-size: 12px;
   display: flex; align-items: flex-start; gap: 8px; color: var(--dsw-alias-label-secondary); }
@@ -3555,6 +3857,13 @@ body[data-ds-dark-theme] .sa-root {
       const [tagFilter, setTagFilter] = React.useState(() => readTagFilter(window.localStorage))
       const [newOpen, setNewOpen] = React.useState(false)
       const [notice, setNotice] = React.useState('')
+      // The file menu is the panel's own: the browser's native menu has no
+      // "open with the default application" entry, so right-click on a file
+      // link opens this instead.
+      const [fileMenu, setFileMenu] = React.useState(undefined)
+      // A failed launch or copy is reported here; silence would read as a
+      // dead link.
+      const [toast, setToast] = React.useState(undefined)
       const [preview, setPreview] = React.useState(undefined)
       const [previewFull, setPreviewFull] = React.useState(false)
       const [sheet, setSheet] = React.useState(undefined)
@@ -3776,22 +4085,60 @@ body[data-ds-dark-theme] .sa-root {
         try { ctx.sidebarRight.openResource(fileAddressForPath(sessionId, path)) }
         catch (error) { console.error('[dsh-super-agent] open in sidebar failed', error) }
       }
+      const showToast = (text, tone) => setToast({ text: String(text || ''), tone: tone || 'info', at: Date.now() })
+      React.useEffect(() => {
+        if (!toast) return undefined
+        const timer = setTimeout(() => setToast(undefined), TOAST_MS)
+        return () => clearTimeout(timer)
+      }, [toast && toast.at])
+      // One click on a file link asks the Host to launch that file with the
+      // desktop's own application; the panel never opens anything itself.
+      const openPathOnHost = React.useCallback(async (path, action) => {
+        let resolved
+        try {
+          const outcome = await requestHostOpen(path, action)
+          resolved = outcome.ok === true ? outcome : await stockOpenPath(ctx, path, action, outcome)
+        } catch (error) {
+          // A launch never fails silently: an unexpected error becomes the same
+          // visible notice as a refused one.
+          resolved = { ok: false, code: 'unexpected', error: error && error.message ? error.message : String(error) }
+        }
+        if (resolved.ok !== true) showToast(t('fileOpenFailed', { error: openFailureText(t, resolved) }), 'error')
+        return resolved
+      }, [t, ctx])
+      const copyPathText = async (path) => {
+        try {
+          const clipboard = typeof navigator === 'undefined' ? undefined : navigator.clipboard
+          if (!clipboard || typeof clipboard.writeText !== 'function') throw new Error(t('copyPathUnavailable'))
+          await clipboard.writeText(path)
+          showToast(t('copyPathDone'), 'info')
+        } catch (error) {
+          showToast(t('copyPathFailed', { error: error && error.message ? error.message : String(error) }), 'error')
+        }
+      }
+      const pickFileMenu = (id) => {
+        const menu = fileMenu
+        setFileMenu(undefined)
+        if (!menu) return
+        if (id === 'open') { void openPathOnHost(menu.path, 'open'); return }
+        if (id === 'reveal') { void openPathOnHost(menu.path, 'reveal'); return }
+        if (id === 'copy') { void copyPathText(menu.path); return }
+        if (id === 'preview') showFilePreview(menu.path)
+      }
+      // The delegated listeners are installed once; this ref carries the
+      // newest handlers so they never close over a stale render.
+      const fileActionsRef = React.useRef({})
+      fileActionsRef.current = {
+        open: (path) => { void openPathOnHost(path, 'open') },
+        menu: (path, x, y) => setFileMenu({ path, x, y }),
+      }
       React.useEffect(() => {
         const node = rootRef.current
         if (!node) return undefined
         const onClick = (event) => {
           const target = event.target
           if (!target || typeof target.closest !== 'function') return
-          const mention = target.closest('button[class*="_fileMention_"]')
-          if (mention) {
-            const path = mention.getAttribute('title') || ''
-            if (path) {
-              event.preventDefault()
-              event.stopPropagation()
-              showFilePreview(path)
-              return
-            }
-          }
+          if (handleFileLinkEvent(target, event, fileActionsRef.current, 'click')) return
           const anchor = target.closest('a[href^="http"]')
           if (anchor) {
             const href = anchor.getAttribute('href') || ''
@@ -3802,8 +4149,17 @@ body[data-ds-dark-theme] .sa-root {
             }
           }
         }
+        const onContextMenu = (event) => {
+          const target = event.target
+          if (!target || typeof target.closest !== 'function') return
+          handleFileLinkEvent(target, event, fileActionsRef.current, 'contextmenu')
+        }
         node.addEventListener('click', onClick, true)
-        return () => node.removeEventListener('click', onClick, true)
+        node.addEventListener('contextmenu', onContextMenu, true)
+        return () => {
+          node.removeEventListener('click', onClick, true)
+          node.removeEventListener('contextmenu', onContextMenu, true)
+        }
       }, [])
       const statusLabel = statusOf(selected ? selected.status : 'idle')
       const selectedWorkers = selected && selected.kind === 'super'
@@ -3977,6 +4333,15 @@ body[data-ds-dark-theme] .sa-root {
 
       return h('div', { className: 'sa-root', ref: rootRef, 'data-sa-markdown': MarkdownText ? '1' : '0' },
         h('style', null, CSS),
+        toast && h('div', {
+          className: 'sa-toast', 'data-tone': toast.tone, role: 'status', 'aria-live': 'polite',
+        }, toast.text),
+        fileMenu && h(FileMenu, {
+          t,
+          menu: fileMenu,
+          onClose: () => setFileMenu(undefined),
+          onPick: pickFileMenu,
+        }),
         h(Header, {
           t,
           conversation: selected,
@@ -4011,6 +4376,11 @@ body[data-ds-dark-theme] .sa-root {
             h('div', { className: 'sa-preview-head' },
               h('span', { className: 'sa-preview-title', title: preview.kind === 'file' ? preview.path : preview.href },
                 basename(preview.kind === 'file' ? preview.path : preview.href)),
+              preview.kind === 'file' && h('button', {
+                type: 'button', className: 'sa-icon-button', title: t('openFile'),
+                'data-sa-open-preview': preview.path,
+                onClick: () => { void openPathOnHost(preview.path, 'open') },
+              }, '\u2197'),
               h('button', {
                 type: 'button', className: 'sa-icon-button', title: previewFull ? t('previewRestore') : t('previewFullscreen'),
                 onClick: () => setPreviewFull((value) => !value),
@@ -4107,7 +4477,10 @@ body[data-ds-dark-theme] .sa-root {
     }
 
     return {
-      inject: ['slots', 'locale', 'sessions', 'uiWorkspace', 'sidebarRight'],
+      // `remote.session` opens the stock native opener: a Host that predates
+      // this panel's own route still opens the file instead of reporting a
+      // missing endpoint.
+      inject: ['slots', 'locale', 'sessions', 'uiWorkspace', 'sidebarRight', 'remote', 'remote.session'],
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(NS, { zh: DICT.zh, en: DICT.en }), 'dsh-super-agent: locale')
         const translate = ctx.locale.bind(NS)
@@ -4245,6 +4618,15 @@ body[data-ds-dark-theme] .sa-root {
         statusOf,
         renderText,
         renderMarkdown,
+        isFilePathToken,
+        resourcePathOf,
+        filePathOfTarget,
+        handleFileLinkEvent,
+        requestHostOpen,
+        stockOpenPath,
+        openFailureText,
+        hostPlatform,
+        FileMenu,
         markdownLabels,
         hasMarkdownRenderer: MarkdownText !== undefined,
         resolveStockChatFlag,

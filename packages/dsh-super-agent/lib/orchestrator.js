@@ -9,7 +9,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import { mkdir, readdir } from 'node:fs/promises'
-import { basename, join, resolve } from 'node:path'
+import { basename, isAbsolute, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { PENDING_DECISION_CONTEXT_GUIDANCE, PendingStore } from './pending.js'
 import { MAX_TAG_CHARS, MAX_WORKER_TAGS, normalizeTags } from './state.js'
@@ -672,6 +672,26 @@ export class Orchestrator {
         runtimeErrors: this.runtimeErrors.slice(-5),
       },
     }
+  }
+
+  /**
+   * Absolute directories whose files the panel may hand to the desktop opener.
+   *
+   * The native opener refuses everything else, so this list is the workspace
+   * side of that whitelist: live registry entries plus the plugin's own
+   * non-retired workspaces.
+   * @returns {string[]} Unique absolute workspace paths.
+   */
+  openRoots() {
+    const paths = []
+    const push = (value) => {
+      if (typeof value !== 'string' || value.length === 0 || !isAbsolute(value)) return
+      const normalized = value.length > 1 ? value.replace(/\/+$/, '') : value
+      if (!paths.includes(normalized)) paths.push(normalized)
+    }
+    for (const workspace of this.ctx.workspaceRegistry?.list?.() ?? []) push(workspace.path)
+    for (const workspace of this.store.workspaces()) if (workspace.retired !== true) push(workspace.path)
+    return paths
   }
 
   /** One conversation, with the live agent status layered over durable state. */

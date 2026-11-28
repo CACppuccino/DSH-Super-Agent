@@ -49,8 +49,21 @@ function unavailableBilling() {
   }
 }
 
+/** HTTP status for one opener outcome; the panel reads `code`, the status frames it. */
+function openStatus(outcome) {
+  switch (outcome && outcome.code) {
+    case undefined: return outcome && outcome.ok === true ? 200 : 400
+    case 'not-found': return 404
+    case 'forbidden':
+    case 'outside-roots': return 403
+    case 'launch-failed': return 502
+    case 'unsupported-platform': return 501
+    default: return 400
+  }
+}
+
 /** Create the API dispatcher. */
-export function createApi({ orchestrator, origin, billing, extensions }) {
+export function createApi({ orchestrator, origin, billing, extensions, opener }) {
   /**
    * Resolve one API call.
    * @param {{ method?: string, pathname?: string, query?: Record<string,string>, headers?: Record<string,string|undefined>, body?: unknown }} request
@@ -171,6 +184,36 @@ export function createApi({ orchestrator, origin, billing, extensions }) {
           const message = error instanceof Error ? error.message : String(error)
           return result(200, { sections: [], error: message, generatedAt: Date.now() })
         }
+      }
+      if (upper === 'POST' && parts.length === 1 && parts[0] === 'open') {
+        // The panel cannot hand a path to the desktop itself, so it asks here.
+        // Validation lives in the opener (`lib/open.js`): absolute path,
+        // existing file, and a `realpath` inside the allowed roots.
+        if (!opener || typeof opener.open !== 'function' || typeof opener.reveal !== 'function') {
+          return result(501, { ok: false, code: 'unavailable', error: 'this host has no native file opener' })
+        }
+        const input = objectBody(body)
+        const requestPath = input.path
+        if (typeof requestPath !== 'string' || requestPath.length === 0) {
+          return result(400, { ok: false, code: 'bad-request', error: 'a non-empty "path" string is required' })
+        }
+        if (input.action !== undefined && input.action !== 'open' && input.action !== 'reveal') {
+          return result(400, { ok: false, code: 'bad-request', error: 'action must be "open" or "reveal"' })
+        }
+        const outcome = input.action === 'reveal'
+          ? await opener.reveal(requestPath)
+          : await opener.open(requestPath)
+        if (outcome !== null && typeof outcome === 'object' && outcome.ok === false) {
+          // The opener reports `message`; the wire carries `error`, which is
+          // what the panel shows inside "open failed: <reason>".
+          return result(openStatus(outcome), {
+            ok: false,
+            code: typeof outcome.code === 'string' ? outcome.code : 'launch-failed',
+            error: typeof outcome.message === 'string' && outcome.message.length > 0 ? outcome.message : 'open failed',
+            ...(typeof outcome.path === 'string' ? { path: outcome.path } : {}),
+          })
+        }
+        return result(openStatus(outcome), outcome)
       }
       if (upper === 'GET' && parts.length === 1 && parts[0] === 'usage') {
         const locale = typeof query.locale === 'string' && /^[A-Za-z_-]{2,16}$/.test(query.locale) ? query.locale : 'en'

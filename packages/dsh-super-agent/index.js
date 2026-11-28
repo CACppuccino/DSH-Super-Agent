@@ -11,6 +11,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createApi } from './lib/api.js'
 import { createBilling } from './lib/billing.js'
+import { createFileOpener, defaultOpenRoots } from './lib/open.js'
 import { Orchestrator } from './lib/orchestrator.js'
 import { StateStore, defaultStateDir } from './lib/state.js'
 
@@ -88,7 +89,7 @@ function originOf(ctx) {
 /**
  * Mount the plugin.
  * @param {import('@deepseek-ai/cordis').Context} ctx
- * @param {{ platformSpend?: boolean, privateModule?: string }} [rawConfig]
+ * @param {{ platformSpend?: boolean, privateModule?: string, openRoots?: string[] }} [rawConfig]
  */
 export async function apply(ctx, rawConfig = {}) {
   const config = rawConfig && typeof rawConfig === 'object' ? rawConfig : {}
@@ -130,7 +131,14 @@ export async function apply(ctx, rawConfig = {}) {
   // route. Absent on a fresh clone, so nothing here names a specific
   // integration.
   const extensions = await loadPrivateExtension({ config, ctx })
-  const api = createApi({ orchestrator, origin: originOf(ctx), billing, extensions })
+  // The panel's file links ask here instead of opening anything themselves;
+  // the opener owns the whitelist and the platform launch. Roots are re-read
+  // per request so a workspace created after startup is openable at once.
+  const configOpenRoots = Array.isArray(config.openRoots) ? config.openRoots : []
+  const opener = createFileOpener({
+    roots: () => defaultOpenRoots({ workspaces: orchestrator.openRoots(), extra: configOpenRoots }),
+  })
+  const api = createApi({ orchestrator, origin: originOf(ctx), billing, extensions, opener })
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
     path: '/superagent',

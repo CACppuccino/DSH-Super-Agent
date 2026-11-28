@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, test } from 'node:test'
+import { realpath } from 'node:fs/promises'
 import { createApi, isAuthorized } from '../lib/api.js'
+import { createFileOpener } from '../lib/open.js'
 import { createBilling } from '../lib/billing.js'
 import { Orchestrator } from '../lib/orchestrator.js'
 import { StateStore } from '../lib/state.js'
@@ -24,7 +26,7 @@ async function setup(options = {}) {
   const store = new StateStore(join(stateDir, 'state.json'))
   const orchestrator = new Orchestrator({ ctx: host, store, stateDir })
   await orchestrator.load()
-  const api = createApi({ orchestrator, origin: ORIGIN, billing: options.billing, extensions: options.extensions })
+  const api = createApi({ orchestrator, origin: ORIGIN, billing: options.billing, extensions: options.extensions, opener: options.opener })
   return { stateDir, host, orchestrator, api }
 }
 
@@ -637,6 +639,110 @@ test('pending update and retract routes revise and withdraw cards', async () => 
   })
   assert.equal(retractAnswered.status, 400)
   assert.match(retractAnswered.body.error, /answered and cannot be retracted/)
+})
+
+test('the open route launches one whitelisted file through the opener', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-super-agent-open-root-'))
+  dirs.push(root)
+  const file = join(root, 'report.xlsx')
+  await writeFile(file, 'x')
+  const calls = []
+  const opener = createFileOpener({ roots: [root], platform: 'darwin', run: async (command, args) => { calls.push([command, args]) } })
+  const { api } = await setup({ opener })
+
+  const opened = await api.request({ method: 'POST', pathname: '/superagent/api/open', headers, body: { path: file } })
+  assert.equal(opened.status, 200)
+  assert.equal(opened.body.ok, true)
+  assert.deepEqual(calls, [['open', [await realpath(file)]]], 'the panel never builds a shell string')
+
+  const revealed = await api.request({ method: 'POST', pathname: '/superagent/api/open', headers, body: { path: file, action: 'reveal' } })
+  assert.equal(revealed.status, 200)
+  assert.deepEqual(calls[1], ['open', ['-R', await realpath(file)]])
+})
+
+test('the open route refuses malformed bodies, traversal, symlink escapes, and unauthorized callers', async () => {
+  const base = await mkdtemp(join(tmpdir(), 'dsh-super-agent-open-root-'))
+  dirs.push(base)
+  const root = join(base, 'root')
+  const outside = join(base, 'outside')
+  await mkdir(root, { recursive: true })
+  await mkdir(outside, { recursive: true })
+  const inside = join(root, 'report.xlsx')
+  const secret = join(outside, 'secret.txt')
+  await writeFile(inside, 'x')
+  await writeFile(secret, 'y')
+  await symlink(secret, join(root, 'escape.txt'))
+  const calls = []
+  const opener = createFileOpener({ roots: [root], platform: 'darwin', run: async (command, args) => { calls.push([command, args]) } })
+  const { api } = await setup({ opener })
+
+  const unauthorized = await api.request({
+    method: 'POST', pathname: '/superagent/api/open', headers: { host: '127.0.0.1:63100' }, body: { path: inside },
+  })
+  assert.equal(unauthorized.status, 403, 'the same-origin marker still gates the route')
+
+  const get = await api.request({ method: 'GET', pathname: '/superagent/api/open', headers })
+  assert.equal(get.status, 404, 'the route has one method')
+
+  for (const body of [{}, { path: '' }, { path: 42 }, { path: [inside] }]) {
+    const refused = await api.request({ method: 'POST', pathname: '/superagent/api/open', headers, body })
+    assert.equal(refused.status, 400, JSON.stringify(body))
+    assert.equal(refused.body.code, 'bad-request')
+  }
+
+  const badAction = await api.request({
+    method: 'POST', pathname: '/superagent/api/open', headers, body: { path: inside, action: 'delete' },
+  })
+  assert.equal(badAction.status, 400)
+  assert.match(badAction.body.error, /action must be "open" or "reveal"/)
+
+  const relative = await api.request({ method: 'POST', pathname: '/superagent/api/open', headers, body: { path: 'report.xlsx' } })
+  assert.equal(relative.status, 400)
+  assert.equal(relative.body.code, 'not-absolute')
+
+  const missing = await api.request({
+    method: 'POST', pathname: '/superagent/api/open', headers, body: { path: join(root, 'ghost.xlsx') },
+  })
+  assert.equal(missing.status, 404)
+  assert.equal(missing.body.code, 'not-found')
+
+  const traversal = await api.request({
+    method: 'POST', pathname: '/superagent/api/open', headers, body: { path: join(root, '..', 'outside', 'secret.txt') },
+  })
+  assert.equal(traversal.status, 403)
+  assert.equal(traversal.body.code, 'outside-roots')
+
+  const escape = await api.request({
+    method: 'POST', pathname: '/superagent/api/open', headers, body: { path: join(root, 'escape.txt') },
+  })
+  assert.equal(escape.status, 403, 'a symlink cannot carry the request out of the root')
+  assert.equal(escape.body.code, 'outside-roots')
+
+  assert.deepEqual(calls, [], 'no refused request reached the launcher')
+})
+
+test('the open route reports a host without an opener and a failing launcher', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-super-agent-open-root-'))
+  dirs.push(root)
+  const file = join(root, 'report.md')
+  await writeFile(file, '# x\n')
+
+  const absent = await setup()
+  const unavailable = await absent.api.request({
+    method: 'POST', pathname: '/superagent/api/open', headers, body: { path: file },
+  })
+  assert.equal(unavailable.status, 501)
+  assert.equal(unavailable.body.code, 'unavailable')
+
+  const failing = createFileOpener({
+    roots: [root], platform: 'darwin', run: async () => { throw new Error('open failed: LaunchServices refused') },
+  })
+  const { api } = await setup({ opener: failing })
+  const launched = await api.request({ method: 'POST', pathname: '/superagent/api/open', headers, body: { path: file } })
+  assert.equal(launched.status, 502)
+  assert.equal(launched.body.ok, false)
+  assert.equal(launched.body.code, 'launch-failed')
+  assert.match(launched.body.error, /LaunchServices refused/)
 })
 
 test('the extensions route is read-only, authorized, and hides a failing module', async () => {
